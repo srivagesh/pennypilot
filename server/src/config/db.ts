@@ -32,12 +32,16 @@ export function getPool(): Pool {
     );
   }
 
+  const parsedUrl = new URL(connectionString);
   const isLocal =
-    connectionString.includes('127.0.0.1') ||
-    connectionString.includes('localhost');
+    parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost';
 
   pool = new Pool({
-    connectionString,
+    host: parsedUrl.hostname,
+    port: parsedUrl.port ? Number(parsedUrl.port) : 5432,
+    user: decodeURIComponent(parsedUrl.username),
+    password: decodeURIComponent(parsedUrl.password),
+    database: parsedUrl.pathname.replace(/^\//, '') || 'postgres',
     max: 5,
     idleTimeoutMillis: 20000,
     connectionTimeoutMillis: 10000,
@@ -238,7 +242,8 @@ export async function getDatabaseHealth(): Promise<'connected' | 'disconnected'>
   try {
     await getPool().query('SELECT 1');
     return 'connected';
-  } catch {
+  } catch (err) {
+    console.error('Database health check failed:', err);
     return 'disconnected';
   }
 }
