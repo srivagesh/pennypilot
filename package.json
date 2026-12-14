@@ -8,7 +8,7 @@
     "dev": "concurrently -n API,WEB -c blue,emerald \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
     "dev:server": "npm --prefix server run dev",
     "dev:client": "npm --prefix client run dev",
-    "build": "npm --prefix server run build && npm --prefix client run build",
+    "build": "npm --prefix server run compile && npm --prefix client run build",
     "test": "npm --prefix server test && npm --prefix client test",
     "seed": "npm --prefix server run seed"
   },

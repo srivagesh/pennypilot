@@ -6,7 +6,7 @@
   "main": "dist/server.js",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "tsc",
+    "compile": "tsc",
     "start": "node dist/server.js",
     "seed": "tsx src/utils/seed.ts",
     "test": "jest --runInBand",
