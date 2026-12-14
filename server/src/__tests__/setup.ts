@@ -1,32 +1,29 @@
-import fs from 'fs';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import mongoose from 'mongoose';
-
-let mongoServer: MongoMemoryServer;
-
-const LOCAL_MONGOD = 'C:\\Program Files\\MongoDB\\Server\\9.0\\bin\\mongod.exe';
+import { newDb } from 'pg-mem';
+import { Pool } from 'pg';
+import { ensureSchema, query, setTestPool } from '../config/db';
 
 beforeAll(async () => {
   process.env.NODE_ENV = 'test';
   process.env.JWT_SECRET = 'test_jwt_secret_key_for_pennypilot_suites';
 
-  const systemBinary = fs.existsSync(LOCAL_MONGOD) ? LOCAL_MONGOD : undefined;
-  mongoServer = await MongoMemoryServer.create(
-    systemBinary ? { binary: { systemBinary } } : undefined
-  );
-  await mongoose.connect(mongoServer.getUri());
-}, 120000);
+  const mem = newDb({ autoCreateForeignKeyIndices: true });
+  const pgAdapter = mem.adapters.createPg();
+  const testPool = new pgAdapter.Pool() as unknown as Pool;
+  setTestPool(testPool);
+  await ensureSchema();
+});
 
 afterEach(async () => {
-  const collections = mongoose.connection.collections;
-  for (const key of Object.keys(collections)) {
-    await collections[key].deleteMany({});
-  }
+  await query(`DELETE FROM pennypilot.notifications`);
+  await query(`DELETE FROM pennypilot.goal_contributions`);
+  await query(`DELETE FROM pennypilot.financial_goals`);
+  await query(`DELETE FROM pennypilot.budgets`);
+  await query(`DELETE FROM pennypilot.transactions`);
+  await query(`DELETE FROM pennypilot.recurring_payments`);
+  await query(`DELETE FROM pennypilot.categories`);
+  await query(`DELETE FROM pennypilot.users`);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  if (mongoServer) {
-    await mongoServer.stop();
-  }
+  setTestPool(null);
 });

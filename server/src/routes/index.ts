@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import mongoose from 'mongoose';
+import { getDatabaseHealth } from '../config/db';
 import analyticsRoutes from './analytics.routes';
 import authRoutes from './auth.routes';
 import budgetRoutes from './budget.routes';
@@ -14,13 +14,15 @@ import userRoutes from './user.routes';
 
 const router = Router();
 
-router.get('/health', (_req, res) => {
+router.get('/health', async (_req, res) => {
+  const dbState = await getDatabaseHealth();
   res.status(200).json({
     success: true,
     data: {
       status: 'ok',
       service: 'pennypilot-api',
-      dbState: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+      database: 'supabase-postgres',
+      dbState,
       uptimeSeconds: Math.round(process.uptime())
     }
   });

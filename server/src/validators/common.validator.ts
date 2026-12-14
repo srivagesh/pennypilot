@@ -1,10 +1,9 @@
-import mongoose from 'mongoose';
 import { z } from 'zod';
 import { rupeesToPaise } from '../utils/money';
 
 export const objectIdSchema = z
   .string()
-  .refine((val) => mongoose.isValidObjectId(val), { message: 'Invalid ObjectId' });
+  .uuid({ message: 'Invalid ID format' });
 
 export const idParamSchema = z.object({
   id: objectIdSchema

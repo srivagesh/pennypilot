@@ -1,49 +1,38 @@
 import bcrypt from 'bcryptjs';
-import mongoose from 'mongoose';
-import { connectDatabase, disconnectDatabase } from '../config/db';
-import { Budget } from '../models/Budget';
-import { Category } from '../models/Category';
-import { FinancialGoal } from '../models/FinancialGoal';
-import { Notification } from '../models/Notification';
-import { RecurringPayment } from '../models/RecurringPayment';
-import { PaymentMethod, Transaction, TransactionType } from '../models/Transaction';
-import { User } from '../models/User';
-import { seedDefaultCategoriesForUser } from '../services/category.service';
+import crypto from 'crypto';
+import { disconnectDatabase, ensureSchema, query } from '../config/db';
 import { evaluateBudgetAlertsForCategory } from '../services/budget.service';
+import { seedDefaultCategoriesForUser } from '../services/category.service';
 import { buildTransactionFingerprint } from '../services/transaction.service';
+import { PaymentMethod, TransactionType } from '../types/domain';
 import { rupeesToPaise } from './money';
 
-async function seedDemoData() {
-  await connectDatabase();
-
+export async function seedDemoData(
+  options: { resetExisting?: boolean } = { resetExisting: true }
+): Promise<void> {
   const demoEmail = 'demo@pennypilot.in';
-  const existingUser = await User.findOne({ email: demoEmail });
+  const existing = await query<{ id: string }>(
+    `SELECT id FROM pennypilot.users WHERE email = $1`,
+    [demoEmail]
+  );
 
-  if (existingUser) {
-    await Promise.all([
-      Transaction.deleteMany({ userId: existingUser._id }),
-      Budget.deleteMany({ userId: existingUser._id }),
-      FinancialGoal.deleteMany({ userId: existingUser._id }),
-      RecurringPayment.deleteMany({ userId: existingUser._id }),
-      Notification.deleteMany({ userId: existingUser._id }),
-      Category.deleteMany({ userId: existingUser._id })
-    ]);
-    await existingUser.deleteOne();
+  if (existing.rows[0]) {
+    if (!options.resetExisting) return;
+    await query(`DELETE FROM pennypilot.users WHERE id = $1`, [existing.rows[0].id]);
   }
 
+  const userId = crypto.randomUUID();
   const passwordHash = await bcrypt.hash('DemoPass@123', 12);
-  const user = await User.create({
-    name: 'Aarav Sharma',
-    email: demoEmail,
-    passwordHash,
-    currency: 'INR',
-    monthlyIncomeTargetPaise: rupeesToPaise(95000),
-    themePreference: 'light'
-  });
 
-  const categories = await seedDefaultCategoriesForUser(user._id);
-  const catMap = new Map<string, mongoose.Types.ObjectId>(
-    categories.map((c) => [`${c.type}:${c.name}`, c._id])
+  await query(
+    `INSERT INTO pennypilot.users (id, name, email, password_hash, currency, monthly_income_target_paise, theme_preference)
+     VALUES ($1, 'Aarav Sharma', $2, $3, 'INR', $4, 'light')`,
+    [userId, demoEmail, passwordHash, rupeesToPaise(95000)]
+  );
+
+  const categories = await seedDefaultCategoriesForUser(userId);
+  const catMap = new Map<string, string>(
+    categories.map((c) => [`${c.type}:${c.name}`, c.id])
   );
 
   const now = new Date();
@@ -60,7 +49,6 @@ async function seedDemoData() {
     return d;
   };
 
-  // Seed 4 months of realistic cashflow history (-3, -2, -1, 0)
   const txSeeds: Array<{
     monthOffset: number;
     day: number;
@@ -211,33 +199,36 @@ async function seedDemoData() {
     }
   }
 
-  const txDocs = txSeeds.map((item) => {
+  for (const item of txSeeds) {
     const date = makeDate(item.monthOffset, item.day);
     const amountPaise = rupeesToPaise(item.amount);
     const categoryId = catMap.get(`${item.type}:${item.category}`)!;
-    return {
-      userId: user._id,
-      type: item.type,
-      amountPaise,
-      categoryId,
-      title: item.title,
-      description: item.description,
-      paymentMethod: item.paymentMethod,
-      date,
-      isRecurring: Boolean(item.isRecurring),
-      dedupFingerprint: buildTransactionFingerprint({
-        userId: user._id.toString(),
-        date,
-        type: item.type,
+    await query(
+      `INSERT INTO pennypilot.transactions
+         (id, user_id, type, amount_paise, category_id, title, description, payment_method, date, is_recurring, dedup_fingerprint)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [
+        crypto.randomUUID(),
+        userId,
+        item.type,
         amountPaise,
-        title: item.title
-      })
-    };
-  });
+        categoryId,
+        item.title,
+        item.description,
+        item.paymentMethod,
+        date,
+        Boolean(item.isRecurring),
+        buildTransactionFingerprint({
+          userId,
+          date,
+          type: item.type,
+          amountPaise,
+          title: item.title
+        })
+      ]
+    );
+  }
 
-  await Transaction.insertMany(txDocs);
-
-  // Current month budgets
   const budgetSeeds = [
     { category: 'Food', limit: 9500, threshold: 80 },
     { category: 'Transport', limit: 4000, threshold: 80 },
@@ -248,158 +239,176 @@ async function seedDemoData() {
 
   for (const b of budgetSeeds) {
     const categoryId = catMap.get(`expense:${b.category}`)!;
-    await Budget.create({
-      userId: user._id,
-      categoryId,
-      month: curMonth,
-      year: curYear,
-      limitPaise: rupeesToPaise(b.limit),
-      alertThresholdPercent: b.threshold
-    });
-    await evaluateBudgetAlertsForCategory(user._id, categoryId, curYear, curMonth);
+    await query(
+      `INSERT INTO pennypilot.budgets
+         (id, user_id, category_id, month, year, limit_paise, alert_threshold_percent)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        crypto.randomUUID(),
+        userId,
+        categoryId,
+        curMonth,
+        curYear,
+        rupeesToPaise(b.limit),
+        b.threshold
+      ]
+    );
+    await evaluateBudgetAlertsForCategory(userId, categoryId, curYear, curMonth);
   }
 
-  // Financial goals
-  await FinancialGoal.insertMany([
+  const goalSeeds = [
     {
-      userId: user._id,
       title: '6-Month Emergency Fund',
       category: 'emergency_fund',
-      targetAmountPaise: rupeesToPaise(300000),
-      savedAmountPaise: rupeesToPaise(185000),
+      target: 300000,
+      saved: 185000,
       targetDate: makeDate(6, 1),
-      status: 'active',
-      contributions: [
-        {
-          amountPaise: rupeesToPaise(150000),
-          note: 'Existing FD reserve',
-          date: makeDate(-2, 5)
-        },
-        {
-          amountPaise: rupeesToPaise(35000),
-          note: 'Monthly transfer',
-          date: makeDate(-1, 5)
-        }
+      contribs: [
+        { amount: 150000, note: 'Existing FD reserve', date: makeDate(-2, 5) },
+        { amount: 35000, note: 'Monthly transfer', date: makeDate(-1, 5) }
       ]
     },
     {
-      userId: user._id,
       title: 'Workstation Laptop Upgrade',
       category: 'laptop',
-      targetAmountPaise: rupeesToPaise(145000),
-      savedAmountPaise: rupeesToPaise(92000),
+      target: 145000,
+      saved: 92000,
       targetDate: makeDate(3, 15),
-      status: 'active',
-      contributions: [
-        {
-          amountPaise: rupeesToPaise(92000),
-          note: 'Freelance savings allocation',
-          date: makeDate(-1, 15)
-        }
+      contribs: [
+        { amount: 92000, note: 'Freelance savings allocation', date: makeDate(-1, 15) }
       ]
     },
     {
-      userId: user._id,
       title: 'Ladakh Bike & Road Trip',
       category: 'travel',
-      targetAmountPaise: rupeesToPaise(65000),
-      savedAmountPaise: rupeesToPaise(41000),
+      target: 65000,
+      saved: 41000,
       targetDate: makeDate(4, 10),
-      status: 'active',
-      contributions: [
-        {
-          amountPaise: rupeesToPaise(41000),
-          note: 'Travel jar',
-          date: makeDate(-1, 20)
-        }
-      ]
+      contribs: [{ amount: 41000, note: 'Travel jar', date: makeDate(-1, 20) }]
     }
-  ]);
+  ];
 
-  // Upcoming recurring payments
+  for (const g of goalSeeds) {
+    const goalId = crypto.randomUUID();
+    await query(
+      `INSERT INTO pennypilot.financial_goals
+         (id, user_id, title, category, target_amount_paise, saved_amount_paise, target_date, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')`,
+      [
+        goalId,
+        userId,
+        g.title,
+        g.category,
+        rupeesToPaise(g.target),
+        rupeesToPaise(g.saved),
+        g.targetDate
+      ]
+    );
+    for (const c of g.contribs) {
+      await query(
+        `INSERT INTO pennypilot.goal_contributions (id, goal_id, user_id, amount_paise, note, date)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [crypto.randomUUID(), goalId, userId, rupeesToPaise(c.amount), c.note, c.date]
+      );
+    }
+  }
+
   const nextMonthDate = (day: number) => {
     const candidate = makeDate(0, day);
-    if (candidate.getTime() < now.getTime()) {
-      return makeDate(1, day);
-    }
+    if (candidate.getTime() < now.getTime()) return makeDate(1, day);
     return candidate;
   };
 
-  await RecurringPayment.insertMany([
+  const recurringSeeds = [
     {
-      userId: user._id,
       title: 'Apartment Monthly Rent',
       kind: 'rent',
       type: 'expense',
-      amountPaise: rupeesToPaise(22000),
-      categoryId: catMap.get('expense:Rent')!,
-      paymentMethod: 'bank_transfer',
-      frequency: 'monthly',
-      startDate: makeDate(-3, 2),
-      nextDueDate: nextMonthDate(2),
-      lastPaidDate: makeDate(0, 2),
-      reminderDaysBefore: 5,
-      isActive: true
+      amount: 22000,
+      category: 'Rent',
+      method: 'bank_transfer',
+      freq: 'monthly',
+      start: makeDate(-3, 2),
+      nextDue: nextMonthDate(2),
+      lastPaid: makeDate(0, 2),
+      remind: 5
     },
     {
-      userId: user._id,
       title: 'Home Broadband & Cloud Storage',
       kind: 'subscription',
       type: 'expense',
-      amountPaise: rupeesToPaise(1499),
-      categoryId: catMap.get('expense:Utilities')!,
-      paymentMethod: 'upi',
-      frequency: 'monthly',
-      startDate: makeDate(-3, 20),
-      nextDueDate: makeDate(0, Math.min(28, curDay + 2)),
-      lastPaidDate: makeDate(-1, 20),
-      reminderDaysBefore: 5,
-      isActive: true
+      amount: 1499,
+      category: 'Utilities',
+      method: 'upi',
+      freq: 'monthly',
+      start: makeDate(-3, 20),
+      nextDue: makeDate(0, Math.min(28, curDay + 2)),
+      lastPaid: makeDate(-1, 20),
+      remind: 5
     },
     {
-      userId: user._id,
       title: 'Health & Term Insurance EMI',
       kind: 'emi',
       type: 'expense',
-      amountPaise: rupeesToPaise(4500),
-      categoryId: catMap.get('expense:Healthcare')!,
-      paymentMethod: 'bank_transfer',
-      frequency: 'monthly',
-      startDate: makeDate(-3, 24),
-      nextDueDate: makeDate(0, Math.min(28, curDay + 4)),
-      lastPaidDate: makeDate(-1, 24),
-      reminderDaysBefore: 5,
-      isActive: true
+      amount: 4500,
+      category: 'Healthcare',
+      method: 'bank_transfer',
+      freq: 'monthly',
+      start: makeDate(-3, 24),
+      nextDue: makeDate(0, Math.min(28, curDay + 4)),
+      lastPaid: makeDate(-1, 24),
+      remind: 5
     },
     {
-      userId: user._id,
       title: 'Monthly Tech Salary',
       kind: 'income',
       type: 'income',
-      amountPaise: rupeesToPaise(85000),
-      categoryId: catMap.get('income:Salary')!,
-      paymentMethod: 'bank_transfer',
-      frequency: 'monthly',
-      startDate: makeDate(-3, 1),
-      nextDueDate: makeDate(1, 1),
-      lastPaidDate: makeDate(0, 1),
-      reminderDaysBefore: 3,
-      isActive: true
+      amount: 85000,
+      category: 'Salary',
+      method: 'bank_transfer',
+      freq: 'monthly',
+      start: makeDate(-3, 1),
+      nextDue: makeDate(1, 1),
+      lastPaid: makeDate(0, 1),
+      remind: 3
     }
-  ]);
+  ];
 
-  console.log('Seeded PennyPilot demo account:');
-  console.log('  Email:    demo@pennypilot.in');
-  console.log('  Password: DemoPass@123');
+  for (const r of recurringSeeds) {
+    await query(
+      `INSERT INTO pennypilot.recurring_payments
+         (id, user_id, title, kind, type, amount_paise, category_id, payment_method, frequency, start_date, next_due_date, last_paid_date, reminder_days_before, is_active)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true)`,
+      [
+        crypto.randomUUID(),
+        userId,
+        r.title,
+        r.kind,
+        r.type,
+        rupeesToPaise(r.amount),
+        catMap.get(`${r.type}:${r.category}`)!,
+        r.method,
+        r.freq,
+        r.start,
+        r.nextDue,
+        r.lastPaid,
+        r.remind
+      ]
+    );
+  }
 }
 
-seedDemoData()
-  .then(async () => {
-    await disconnectDatabase();
-    process.exit(0);
-  })
-  .catch(async (err) => {
-    console.error('Seed failed:', err);
-    await disconnectDatabase();
-    process.exit(1);
-  });
+if (require.main === module) {
+  ensureSchema()
+    .then(() => seedDemoData({ resetExisting: true }))
+    .then(async () => {
+      console.log('Seeded PennyPilot demo account (demo@pennypilot.in / DemoPass@123)');
+      await disconnectDatabase();
+      process.exit(0);
+    })
+    .catch(async (err) => {
+      console.error('Seed failed:', err);
+      await disconnectDatabase();
+      process.exit(1);
+    });
+}

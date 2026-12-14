@@ -1,12 +1,11 @@
-import mongoose from 'mongoose';
-import { RecurringPayment } from '../models/RecurringPayment';
-import { Transaction } from '../models/Transaction';
+import { query } from '../config/db';
+import { RecurringKind, TransactionType } from '../types/domain';
 import { getDaysInMonth, getMonthRange, startOfUtcDay } from '../utils/date';
 import { formatINR } from '../utils/money';
 import { createDeduplicatedNotification } from './notification.service';
 
 export async function getCashflowForecast(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   referenceDate: Date = new Date()
 ) {
   const year = referenceDate.getUTCFullYear();
@@ -18,88 +17,83 @@ export async function getCashflowForecast(
   const currentMonthRange = getMonthRange(year, month);
   const todayStart = startOfUtcDay(referenceDate);
 
-  // Trailing 3 full calendar months for historical baseline
   const threeMonthsAgoStart = new Date(Date.UTC(year, month - 4, 1, 0, 0, 0, 0));
   const lastFullMonthEnd = new Date(Date.UTC(year, month - 1, 0, 23, 59, 59, 999));
 
-  const [allTimeAgg, currentMonthAgg, trailingHistoryAgg, activeRecurring] =
-    await Promise.all([
-      Transaction.aggregate<{ _id: 'income' | 'expense'; totalPaise: number }>([
-        { $match: { userId } },
-        { $group: { _id: '$type', totalPaise: { $sum: '$amountPaise' } } }
-      ]),
-      Transaction.aggregate<{ _id: 'income' | 'expense'; totalPaise: number }>([
-        {
-          $match: {
-            userId,
-            date: { $gte: currentMonthRange.start, $lte: currentMonthRange.end }
-          }
-        },
-        { $group: { _id: '$type', totalPaise: { $sum: '$amountPaise' } } }
-      ]),
-      Transaction.aggregate<{
-        _id: {
-          year: number;
-          month: number;
-          type: 'income' | 'expense';
-          isRecurring: boolean;
-        };
-        totalPaise: number;
-      }>([
-        {
-          $match: {
-            userId,
-            date: { $gte: threeMonthsAgoStart, $lte: lastFullMonthEnd }
-          }
-        },
-        {
-          $group: {
-            _id: {
-              year: { $year: '$date' },
-              month: { $month: '$date' },
-              type: '$type',
-              isRecurring: '$isRecurring'
-            },
-            totalPaise: { $sum: '$amountPaise' }
-          }
-        }
-      ]),
-      RecurringPayment.find({
-        userId,
-        isActive: true,
-        nextDueDate: { $lte: currentMonthRange.end }
-      })
-        .populate('categoryId', 'name color')
-        .sort({ nextDueDate: 1 })
-    ]);
+  const [allTimeRes, currentMonthRes, trailingTxRes, recurringRes] = await Promise.all([
+    query<{ type: TransactionType; total_paise: string }>(
+      `SELECT type, COALESCE(SUM(amount_paise), 0)::text AS total_paise
+       FROM pennypilot.transactions WHERE user_id = $1 GROUP BY type`,
+      [userId]
+    ),
+    query<{ type: TransactionType; total_paise: string }>(
+      `SELECT type, COALESCE(SUM(amount_paise), 0)::text AS total_paise
+       FROM pennypilot.transactions
+       WHERE user_id = $1 AND date >= $2 AND date <= $3
+       GROUP BY type`,
+      [userId, currentMonthRange.start, currentMonthRange.end]
+    ),
+    query<{
+      type: TransactionType;
+      amount_paise: string | number;
+      is_recurring: boolean;
+      date: Date;
+    }>(
+      `SELECT type, amount_paise, is_recurring, date
+       FROM pennypilot.transactions
+       WHERE user_id = $1 AND date >= $2 AND date <= $3`,
+      [userId, threeMonthsAgoStart, lastFullMonthEnd]
+    ),
+    query<{
+      id: string;
+      title: string;
+      type: TransactionType;
+      kind: RecurringKind;
+      amount_paise: string | number;
+      next_due_date: Date;
+    }>(
+      `SELECT id, title, type, kind, amount_paise, next_due_date
+       FROM pennypilot.recurring_payments
+       WHERE user_id = $1 AND is_active = true AND next_due_date <= $2
+       ORDER BY next_due_date ASC`,
+      [userId, currentMonthRange.end]
+    )
+  ]);
 
-  const allTimeIncome = allTimeAgg.find((t) => t._id === 'income')?.totalPaise ?? 0;
-  const allTimeExpense = allTimeAgg.find((t) => t._id === 'expense')?.totalPaise ?? 0;
+  const allTimeIncome = Number(
+    allTimeRes.rows.find((t) => t.type === 'income')?.total_paise || '0'
+  );
+  const allTimeExpense = Number(
+    allTimeRes.rows.find((t) => t.type === 'expense')?.total_paise || '0'
+  );
   const currentBalancePaise = allTimeIncome - allTimeExpense;
 
-  const monthIncomeToDatePaise =
-    currentMonthAgg.find((t) => t._id === 'income')?.totalPaise ?? 0;
-  const monthExpenseToDatePaise =
-    currentMonthAgg.find((t) => t._id === 'expense')?.totalPaise ?? 0;
+  const monthIncomeToDatePaise = Number(
+    currentMonthRes.rows.find((t) => t.type === 'income')?.total_paise || '0'
+  );
+  const monthExpenseToDatePaise = Number(
+    currentMonthRes.rows.find((t) => t.type === 'expense')?.total_paise || '0'
+  );
 
-  // Compute historical monthly averages across active trailing months (up to 3)
   const monthBuckets = new Map<
     string,
     { income: number; totalExpense: number; nonRecurringExpense: number }
   >();
-  for (const row of trailingHistoryAgg) {
-    const key = `${row._id.year}-${row._id.month}`;
+  for (const row of trailingTxRes.rows) {
+    const d = new Date(row.date);
+    const key = `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}`;
     const entry = monthBuckets.get(key) ?? {
       income: 0,
       totalExpense: 0,
       nonRecurringExpense: 0
     };
-    if (row._id.type === 'income') {
-      entry.income += row.totalPaise;
+    const amt = Number(row.amount_paise);
+    if (row.type === 'income') {
+      entry.income += amt;
     } else {
-      entry.totalExpense += row.totalPaise;
-      if (!row._id.isRecurring) {
-        entry.nonRecurringExpense += row.totalPaise;
+      entry.totalExpense += amt;
+      if (!row.is_recurring) {
+        entry.nonRecurringExpense += amt;
       }
     }
     monthBuckets.set(key, entry);
@@ -129,7 +123,6 @@ export async function getCashflowForecast(
   const averageMonthlySavingsPaise =
     averageMonthlyIncomePaise - averageMonthlyExpensePaise;
 
-  // Daily discretionary burn rate: fallback to current month daily pace if no trailing history
   let dailyDiscretionaryExpensePaise = 0;
   if (monthBuckets.size > 0) {
     const avgMonthlyDiscretionary =
@@ -142,16 +135,16 @@ export async function getCashflowForecast(
   const projectedDiscretionaryRemainingPaise =
     dailyDiscretionaryExpensePaise * remainingDaysInMonth;
 
-  // Upcoming scheduled recurring payments due in remaining days (or overdue this cycle)
+  const activeRecurring = recurringRes.rows;
   const upcomingRecurringBills = activeRecurring.filter((r) => r.type === 'expense');
   const upcomingRecurringIncome = activeRecurring.filter((r) => r.type === 'income');
 
   const expectedUpcomingRecurringExpensesPaise = upcomingRecurringBills.reduce(
-    (sum, item) => sum + item.amountPaise,
+    (sum, item) => sum + Number(item.amount_paise),
     0
   );
   const expectedUpcomingRecurringIncomePaise = upcomingRecurringIncome.reduce(
-    (sum, item) => sum + item.amountPaise,
+    (sum, item) => sum + Number(item.amount_paise),
     0
   );
 
@@ -170,7 +163,9 @@ export async function getCashflowForecast(
       estimatedEndOfMonthBalancePaise < lowBalanceBufferPaise);
 
   const shortageAmountPaise =
-    estimatedEndOfMonthBalancePaise < 0 ? Math.abs(estimatedEndOfMonthBalancePaise) : 0;
+    estimatedEndOfMonthBalancePaise < 0
+      ? Math.abs(estimatedEndOfMonthBalancePaise)
+      : 0;
 
   if (shortageRisk && estimatedEndOfMonthBalancePaise < 0) {
     await createDeduplicatedNotification({
@@ -223,12 +218,12 @@ export async function getCashflowForecast(
             : `Projected month-end cashflow looks healthy with an estimated balance of ${formatINR(estimatedEndOfMonthBalancePaise)}.`
     },
     upcomingItems: activeRecurring.map((item) => ({
-      id: item._id.toString(),
+      id: item.id,
       title: item.title,
       type: item.type,
       kind: item.kind,
-      amountPaise: item.amountPaise,
-      nextDueDate: item.nextDueDate
+      amountPaise: Number(item.amount_paise),
+      nextDueDate: item.next_due_date
     })),
     methodology: [
       `Trailing baseline computed from ${monthBuckets.size} full calendar month(s) of transaction history.`,

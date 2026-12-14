@@ -7,11 +7,7 @@ import { asyncHandler } from '../utils/asyncHandler';
 export const getDashboard = asyncHandler(async (req: Request, res: Response) => {
   const month = req.query.month ? Number(req.query.month) : undefined;
   const year = req.query.year ? Number(req.query.year) : undefined;
-  const summary = await analyticsService.getDashboardSummary(
-    req.user!.objectId,
-    month,
-    year
-  );
+  const summary = await analyticsService.getDashboardSummary(req.user!.id, month, year);
   sendSuccess(res, { data: summary });
 });
 
@@ -21,7 +17,7 @@ export const getReports = asyncHandler(async (req: Request, res: Response) => {
   const month = req.query.month ? Number(req.query.month) : undefined;
   const year = req.query.year ? Number(req.query.year) : undefined;
   const reports = await analyticsService.getAnalyticsReports(
-    req.user!.objectId,
+    req.user!.id,
     period,
     month,
     year
@@ -30,6 +26,6 @@ export const getReports = asyncHandler(async (req: Request, res: Response) => {
 });
 
 export const getCashflowForecast = asyncHandler(async (req: Request, res: Response) => {
-  const forecast = await forecastService.getCashflowForecast(req.user!.objectId);
+  const forecast = await forecastService.getCashflowForecast(req.user!.id);
   sendSuccess(res, { data: forecast });
 });

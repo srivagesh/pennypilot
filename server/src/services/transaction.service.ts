@@ -1,7 +1,6 @@
 import crypto from 'crypto';
-import mongoose from 'mongoose';
-import { Category } from '../models/Category';
-import { PaymentMethod, Transaction, TransactionType } from '../models/Transaction';
+import { query } from '../config/db';
+import { PaymentMethod, TransactionType } from '../types/domain';
 import { ApiError } from '../utils/ApiError';
 import { evaluateBudgetAlertsForCategory } from './budget.service';
 
@@ -19,6 +18,52 @@ export function buildTransactionFingerprint(input: {
   return crypto.createHash('sha256').update(raw).digest('hex');
 }
 
+export interface TransactionJoinRow {
+  id: string;
+  user_id: string;
+  type: TransactionType;
+  amount_paise: string | number;
+  category_id: string;
+  title: string;
+  description: string;
+  payment_method: PaymentMethod;
+  date: Date;
+  is_recurring: boolean;
+  recurring_payment_id: string | null;
+  created_at: Date;
+  updated_at: Date;
+  cat_name: string;
+  cat_type: TransactionType;
+  cat_icon: string;
+  cat_color: string;
+}
+
+export function formatTransactionRow(row: TransactionJoinRow) {
+  return {
+    _id: row.id,
+    id: row.id,
+    userId: row.user_id,
+    type: row.type,
+    amountPaise: Number(row.amount_paise),
+    categoryId: {
+      _id: row.category_id,
+      id: row.category_id,
+      name: row.cat_name,
+      type: row.cat_type,
+      icon: row.cat_icon,
+      color: row.cat_color
+    },
+    title: row.title,
+    description: row.description,
+    paymentMethod: row.payment_method,
+    date: row.date,
+    isRecurring: row.is_recurring,
+    recurringPaymentId: row.recurring_payment_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
 export interface ListTransactionsFilter {
   search?: string;
   type?: TransactionType;
@@ -34,50 +79,80 @@ export interface ListTransactionsFilter {
   limit: number;
 }
 
+const SORT_COLUMN_MAP: Record<ListTransactionsFilter['sortBy'], string> = {
+  date: 't.date',
+  amountPaise: 't.amount_paise',
+  title: 't.title',
+  createdAt: 't.created_at'
+};
+
 export async function listTransactions(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   filter: ListTransactionsFilter
 ) {
-  const query: Record<string, unknown> = { userId };
+  const conditions: string[] = ['t.user_id = $1'];
+  const params: unknown[] = [userId];
+  let idx = 2;
 
-  if (filter.type) query.type = filter.type;
-  if (filter.categoryId) query.categoryId = new mongoose.Types.ObjectId(filter.categoryId);
-  if (filter.paymentMethod) query.paymentMethod = filter.paymentMethod;
-
-  if (filter.startDate || filter.endDate) {
-    const dateRange: Record<string, Date> = {};
-    if (filter.startDate) dateRange.$gte = filter.startDate;
-    if (filter.endDate) dateRange.$lte = filter.endDate;
-    query.date = dateRange;
+  if (filter.type) {
+    conditions.push(`t.type = $${idx++}`);
+    params.push(filter.type);
   }
-
-  if (filter.minAmount !== undefined || filter.maxAmount !== undefined) {
-    const amountRange: Record<string, number> = {};
-    if (filter.minAmount !== undefined) amountRange.$gte = filter.minAmount;
-    if (filter.maxAmount !== undefined) amountRange.$lte = filter.maxAmount;
-    query.amountPaise = amountRange;
+  if (filter.categoryId) {
+    conditions.push(`t.category_id = $${idx++}`);
+    params.push(filter.categoryId);
   }
-
+  if (filter.paymentMethod) {
+    conditions.push(`t.payment_method = $${idx++}`);
+    params.push(filter.paymentMethod);
+  }
+  if (filter.startDate) {
+    conditions.push(`t.date >= $${idx++}`);
+    params.push(filter.startDate);
+  }
+  if (filter.endDate) {
+    conditions.push(`t.date <= $${idx++}`);
+    params.push(filter.endDate);
+  }
+  if (filter.minAmount !== undefined) {
+    conditions.push(`t.amount_paise >= $${idx++}`);
+    params.push(filter.minAmount);
+  }
+  if (filter.maxAmount !== undefined) {
+    conditions.push(`t.amount_paise <= $${idx++}`);
+    params.push(filter.maxAmount);
+  }
   if (filter.search) {
-    const escaped = filter.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(escaped, 'i');
-    query.$or = [{ title: regex }, { description: regex }];
+    conditions.push(`(t.title ILIKE $${idx} OR t.description ILIKE $${idx})`);
+    params.push(`%${filter.search}%`);
+    idx += 1;
   }
 
-  const sortDirection = filter.sortOrder === 'asc' ? 1 : -1;
-  const skip = (filter.page - 1) * filter.limit;
+  const whereClause = conditions.join(' AND ');
+  const sortCol = SORT_COLUMN_MAP[filter.sortBy] || 't.date';
+  const sortDir = filter.sortOrder === 'asc' ? 'ASC' : 'DESC';
+  const offset = (filter.page - 1) * filter.limit;
 
-  const [items, total] = await Promise.all([
-    Transaction.find(query)
-      .populate('categoryId', 'name type icon color')
-      .sort({ [filter.sortBy]: sortDirection, _id: -1 })
-      .skip(skip)
-      .limit(filter.limit),
-    Transaction.countDocuments(query)
+  const [rowsRes, countRes] = await Promise.all([
+    query<TransactionJoinRow>(
+      `SELECT t.*, c.name AS cat_name, c.type AS cat_type, c.icon AS cat_icon, c.color AS cat_color
+       FROM pennypilot.transactions t
+       JOIN pennypilot.categories c ON c.id = t.category_id
+       WHERE ${whereClause}
+       ORDER BY ${sortCol} ${sortDir}, t.created_at DESC
+       LIMIT $${idx} OFFSET $${idx + 1}`,
+      [...params, filter.limit, offset]
+    ),
+    query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM pennypilot.transactions t WHERE ${whereClause}`,
+      params
+    )
   ]);
 
+  const total = Number(countRes.rows[0]?.count || '0');
+
   return {
-    items,
+    items: rowsRes.rows.map(formatTransactionRow),
     meta: {
       page: filter.page,
       limit: filter.limit,
@@ -87,22 +162,22 @@ export async function listTransactions(
   };
 }
 
-export async function getTransactionById(
-  userId: mongoose.Types.ObjectId,
-  transactionId: string
-) {
-  const tx = await Transaction.findOne({ _id: transactionId, userId }).populate(
-    'categoryId',
-    'name type icon color'
+export async function getTransactionById(userId: string, transactionId: string) {
+  const res = await query<TransactionJoinRow>(
+    `SELECT t.*, c.name AS cat_name, c.type AS cat_type, c.icon AS cat_icon, c.color AS cat_color
+     FROM pennypilot.transactions t
+     JOIN pennypilot.categories c ON c.id = t.category_id
+     WHERE t.id = $1 AND t.user_id = $2`,
+    [transactionId, userId]
   );
-  if (!tx) {
+  if (!res.rows[0]) {
     throw new ApiError(404, 'Transaction not found', 'TRANSACTION_NOT_FOUND');
   }
-  return tx;
+  return formatTransactionRow(res.rows[0]);
 }
 
 export async function createTransaction(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   input: {
     type: TransactionType;
     amount: number;
@@ -114,10 +189,11 @@ export async function createTransaction(
     isRecurring?: boolean;
   }
 ) {
-  const category = await Category.findOne({
-    _id: input.categoryId,
-    userId
-  });
+  const catRes = await query<{ id: string; name: string; type: TransactionType }>(
+    `SELECT id, name, type FROM pennypilot.categories WHERE id = $1 AND user_id = $2`,
+    [input.categoryId, userId]
+  );
+  const category = catRes.rows[0];
   if (!category) {
     throw new ApiError(404, 'Category not found', 'CATEGORY_NOT_FOUND');
   }
@@ -129,41 +205,48 @@ export async function createTransaction(
     );
   }
 
+  const txId = crypto.randomUUID();
   const dedupFingerprint = buildTransactionFingerprint({
-    userId: userId.toString(),
+    userId,
     date: input.date,
     type: input.type,
     amountPaise: input.amount,
     title: input.title
   });
 
-  const tx = await Transaction.create({
-    userId,
-    type: input.type,
-    amountPaise: input.amount,
-    categoryId: category._id,
-    title: input.title,
-    description: input.description ?? '',
-    paymentMethod: input.paymentMethod,
-    date: input.date,
-    isRecurring: input.isRecurring ?? false,
-    dedupFingerprint
-  });
+  await query(
+    `INSERT INTO pennypilot.transactions
+       (id, user_id, type, amount_paise, category_id, title, description, payment_method, date, is_recurring, dedup_fingerprint)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [
+      txId,
+      userId,
+      input.type,
+      input.amount,
+      category.id,
+      input.title.trim(),
+      input.description ?? '',
+      input.paymentMethod,
+      input.date,
+      input.isRecurring ?? false,
+      dedupFingerprint
+    ]
+  );
 
-  if (tx.type === 'expense') {
+  if (input.type === 'expense') {
     await evaluateBudgetAlertsForCategory(
       userId,
-      category._id,
-      tx.date.getUTCFullYear(),
-      tx.date.getUTCMonth() + 1
+      category.id,
+      input.date.getUTCFullYear(),
+      input.date.getUTCMonth() + 1
     );
   }
 
-  return tx.populate('categoryId', 'name type icon color');
+  return getTransactionById(userId, txId);
 }
 
 export async function updateTransaction(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   transactionId: string,
   updates: {
     type?: TransactionType;
@@ -176,15 +259,34 @@ export async function updateTransaction(
     isRecurring?: boolean;
   }
 ) {
-  const tx = await Transaction.findOne({ _id: transactionId, userId });
-  if (!tx) {
+  const curRes = await query<{
+    id: string;
+    type: TransactionType;
+    amount_paise: string | number;
+    category_id: string;
+    title: string;
+    description: string;
+    payment_method: PaymentMethod;
+    date: Date;
+    is_recurring: boolean;
+  }>(
+    `SELECT id, type, amount_paise, category_id, title, description, payment_method, date, is_recurring
+     FROM pennypilot.transactions WHERE id = $1 AND user_id = $2`,
+    [transactionId, userId]
+  );
+  const current = curRes.rows[0];
+  if (!current) {
     throw new ApiError(404, 'Transaction not found', 'TRANSACTION_NOT_FOUND');
   }
 
-  const nextType = updates.type ?? tx.type;
-  const nextCategoryId = updates.categoryId ?? tx.categoryId.toString();
+  const nextType = updates.type ?? current.type;
+  const nextCategoryId = updates.categoryId ?? current.category_id;
 
-  const category = await Category.findOne({ _id: nextCategoryId, userId });
+  const catRes = await query<{ id: string; name: string; type: TransactionType }>(
+    `SELECT id, name, type FROM pennypilot.categories WHERE id = $1 AND user_id = $2`,
+    [nextCategoryId, userId]
+  );
+  const category = catRes.rows[0];
   if (!category) {
     throw new ApiError(404, 'Category not found', 'CATEGORY_NOT_FOUND');
   }
@@ -196,43 +298,60 @@ export async function updateTransaction(
     );
   }
 
-  tx.type = nextType;
-  tx.categoryId = category._id;
-  if (updates.amount !== undefined) tx.amountPaise = updates.amount;
-  if (updates.title !== undefined) tx.title = updates.title;
-  if (updates.description !== undefined) tx.description = updates.description;
-  if (updates.paymentMethod !== undefined) tx.paymentMethod = updates.paymentMethod;
-  if (updates.date !== undefined) tx.date = updates.date;
-  if (updates.isRecurring !== undefined) tx.isRecurring = updates.isRecurring;
+  const nextAmount = updates.amount ?? Number(current.amount_paise);
+  const nextTitle = updates.title !== undefined ? updates.title.trim() : current.title;
+  const nextDate = updates.date ?? new Date(current.date);
 
-  tx.dedupFingerprint = buildTransactionFingerprint({
-    userId: userId.toString(),
-    date: tx.date,
-    type: tx.type,
-    amountPaise: tx.amountPaise,
-    title: tx.title
+  const dedupFingerprint = buildTransactionFingerprint({
+    userId,
+    date: nextDate,
+    type: nextType,
+    amountPaise: nextAmount,
+    title: nextTitle
   });
 
-  await tx.save();
+  await query(
+    `UPDATE pennypilot.transactions
+     SET type = $1, amount_paise = $2, category_id = $3, title = $4,
+         description = $5, payment_method = $6, date = $7, is_recurring = $8,
+         dedup_fingerprint = $9, updated_at = NOW()
+     WHERE id = $10 AND user_id = $11`,
+    [
+      nextType,
+      nextAmount,
+      category.id,
+      nextTitle,
+      updates.description ?? current.description,
+      updates.paymentMethod ?? current.payment_method,
+      nextDate,
+      updates.isRecurring ?? current.is_recurring,
+      dedupFingerprint,
+      transactionId,
+      userId
+    ]
+  );
 
-  if (tx.type === 'expense') {
+  if (nextType === 'expense') {
     await evaluateBudgetAlertsForCategory(
       userId,
-      category._id,
-      tx.date.getUTCFullYear(),
-      tx.date.getUTCMonth() + 1
+      category.id,
+      nextDate.getUTCFullYear(),
+      nextDate.getUTCMonth() + 1
     );
   }
 
-  return tx.populate('categoryId', 'name type icon color');
+  return getTransactionById(userId, transactionId);
 }
 
 export async function deleteTransaction(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   transactionId: string
 ): Promise<void> {
-  const tx = await Transaction.findOneAndDelete({ _id: transactionId, userId });
-  if (!tx) {
+  const res = await query(
+    `DELETE FROM pennypilot.transactions WHERE id = $1 AND user_id = $2`,
+    [transactionId, userId]
+  );
+  if ((res.rowCount ?? 0) === 0) {
     throw new ApiError(404, 'Transaction not found', 'TRANSACTION_NOT_FOUND');
   }
 }

@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { parse } from 'csv-parse/sync';
-import mongoose from 'mongoose';
-import { PaymentMethod, Transaction, TransactionType } from '../models/Transaction';
+import { query } from '../config/db';
+import { PaymentMethod, TransactionType } from '../types/domain';
 import { ApiError } from '../utils/ApiError';
 import { getMonthRange } from '../utils/date';
 import {
@@ -10,7 +10,10 @@ import {
   rupeesToPaise
 } from '../utils/money';
 import { escapeCsvCell } from '../utils/sanitize';
-import { evaluateBudgetAlertsForCategory, listBudgetsWithStats } from './budget.service';
+import {
+  evaluateBudgetAlertsForCategory,
+  listBudgetsWithStats
+} from './budget.service';
 import { resolveOrCreateCategoryByName } from './category.service';
 import { buildTransactionFingerprint } from './transaction.service';
 
@@ -46,7 +49,12 @@ function normalizeHeaderKey(header: string): string {
 
 function normalizePaymentMethod(raw: string): PaymentMethod | null {
   const cleaned = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
-  if (cleaned === 'bank' || cleaned === 'transfer' || cleaned === 'neft' || cleaned === 'imps') {
+  if (
+    cleaned === 'bank' ||
+    cleaned === 'transfer' ||
+    cleaned === 'neft' ||
+    cleaned === 'imps'
+  ) {
     return 'bank_transfer';
   }
   if (VALID_METHODS.has(cleaned as PaymentMethod)) {
@@ -55,10 +63,7 @@ function normalizePaymentMethod(raw: string): PaymentMethod | null {
   return null;
 }
 
-export async function previewCsvTransactions(
-  userId: mongoose.Types.ObjectId,
-  csvBuffer: Buffer
-) {
+export async function previewCsvTransactions(userId: string, csvBuffer: Buffer) {
   let records: Array<Record<string, string>>;
   try {
     records = parse(csvBuffer, {
@@ -68,7 +73,11 @@ export async function previewCsvTransactions(
       bom: true
     }) as Array<Record<string, string>>;
   } catch {
-    throw new ApiError(400, 'Failed to parse CSV file. Verify formatting and headers.', 'CSV_PARSE_ERROR');
+    throw new ApiError(
+      400,
+      'Failed to parse CSV file. Verify formatting and headers.',
+      'CSV_PARSE_ERROR'
+    );
   }
 
   if (records.length === 0) {
@@ -88,7 +97,7 @@ export async function previewCsvTransactions(
   const seenInFile = new Set<string>();
 
   records.forEach((rawRow, index) => {
-    const rowNumber = index + 2; // 1-based + header row
+    const rowNumber = index + 2;
     const errors: string[] = [];
 
     const rawDate = rawRow.date || rawRow.transactiondate || '';
@@ -116,7 +125,11 @@ export async function previewCsvTransactions(
       errors.push('Title is required');
     }
 
-    const categoryName = (rawRow.category || rawRow.categoryname || 'Uncategorized').trim();
+    const categoryName = (
+      rawRow.category ||
+      rawRow.categoryname ||
+      'Uncategorized'
+    ).trim();
     const description = (rawRow.description || rawRow.notes || '').trim();
     const paymentMethod = normalizePaymentMethod(
       rawRow.paymentmethod || rawRow.method || 'upi'
@@ -132,7 +145,7 @@ export async function previewCsvTransactions(
 
     const type = rawType as TransactionType;
     const fp = buildTransactionFingerprint({
-      userId: userId.toString(),
+      userId,
       date: parsedDate,
       type,
       amountPaise,
@@ -159,13 +172,18 @@ export async function previewCsvTransactions(
     });
   });
 
-  const existingDocs = await Transaction.find({
-    userId,
-    dedupFingerprint: { $in: fingerprintsToCheck }
-  }).select('dedupFingerprint');
-  const existingSet = new Set(
-    existingDocs.map((d) => d.dedupFingerprint).filter((v): v is string => Boolean(v))
-  );
+  const existingSet = new Set<string>();
+  if (fingerprintsToCheck.length > 0) {
+    const placeholders = fingerprintsToCheck.map((_, i) => `$${i + 2}`).join(', ');
+    const existingRes = await query<{ dedup_fingerprint: string }>(
+      `SELECT dedup_fingerprint FROM pennypilot.transactions
+       WHERE user_id = $1 AND dedup_fingerprint IN (${placeholders})`,
+      [userId, ...fingerprintsToCheck]
+    );
+    for (const r of existingRes.rows) {
+      if (r.dedup_fingerprint) existingSet.add(r.dedup_fingerprint);
+    }
+  }
 
   for (const row of parsedRows) {
     if (row.status !== 'valid') continue;
@@ -191,11 +209,11 @@ export async function previewCsvTransactions(
 }
 
 export async function commitCsvTransactions(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   rows: Array<{
     date: Date;
     type: TransactionType;
-    amount: number; // already transformed to paise
+    amount: number;
     categoryName: string;
     title: string;
     description: string;
@@ -206,7 +224,7 @@ export async function commitCsvTransactions(
   const importBatchId = crypto.randomUUID();
   const fingerprints = rows.map((r) =>
     buildTransactionFingerprint({
-      userId: userId.toString(),
+      userId,
       date: r.date,
       type: r.type,
       amountPaise: r.amount,
@@ -214,17 +232,22 @@ export async function commitCsvTransactions(
     })
   );
 
-  const existingDocs = await Transaction.find({
-    userId,
-    dedupFingerprint: { $in: fingerprints }
-  }).select('dedupFingerprint');
-  const existingSet = new Set(
-    existingDocs.map((d) => d.dedupFingerprint).filter((v): v is string => Boolean(v))
-  );
+  const existingSet = new Set<string>();
+  if (fingerprints.length > 0) {
+    const placeholders = fingerprints.map((_, i) => `$${i + 2}`).join(', ');
+    const existingRes = await query<{ dedup_fingerprint: string }>(
+      `SELECT dedup_fingerprint FROM pennypilot.transactions
+       WHERE user_id = $1 AND dedup_fingerprint IN (${placeholders})`,
+      [userId, ...fingerprints]
+    );
+    for (const r of existingRes.rows) {
+      if (r.dedup_fingerprint) existingSet.add(r.dedup_fingerprint);
+    }
+  }
 
-  const categoryCache = new Map<string, mongoose.Types.ObjectId>();
-  const docsToInsert: Array<Record<string, unknown>> = [];
+  const categoryCache = new Map<string, string>();
   const budgetChecks = new Set<string>();
+  let importedCount = 0;
   let skippedDuplicates = 0;
 
   for (let i = 0; i < rows.length; i += 1) {
@@ -245,70 +268,88 @@ export async function commitCsvTransactions(
         row.categoryName,
         row.type
       );
-      categoryId = category._id;
+      categoryId = category.id;
       categoryCache.set(catKey, categoryId);
     }
 
-    docsToInsert.push({
-      userId,
-      type: row.type,
-      amountPaise: row.amount,
-      categoryId,
-      title: row.title,
-      description: row.description,
-      paymentMethod: row.paymentMethod,
-      date: row.date,
-      isRecurring: false,
-      importBatchId,
-      dedupFingerprint: fp
-    });
+    await query(
+      `INSERT INTO pennypilot.transactions
+         (id, user_id, type, amount_paise, category_id, title, description, payment_method, date, is_recurring, import_batch_id, dedup_fingerprint)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, $10, $11)`,
+      [
+        crypto.randomUUID(),
+        userId,
+        row.type,
+        row.amount,
+        categoryId,
+        row.title,
+        row.description,
+        row.paymentMethod,
+        row.date,
+        importBatchId,
+        fp
+      ]
+    );
 
+    importedCount += 1;
     if (row.type === 'expense') {
       budgetChecks.add(
-        `${categoryId.toString()}|${row.date.getUTCFullYear()}|${
-          row.date.getUTCMonth() + 1
-        }`
+        `${categoryId}|${row.date.getUTCFullYear()}|${row.date.getUTCMonth() + 1}`
       );
     }
   }
 
-  if (docsToInsert.length > 0) {
-    await Transaction.insertMany(docsToInsert);
-  }
-
   for (const key of budgetChecks) {
     const [catId, yr, mo] = key.split('|');
-    await evaluateBudgetAlertsForCategory(
-      userId,
-      new mongoose.Types.ObjectId(catId),
-      Number(yr),
-      Number(mo)
-    );
+    await evaluateBudgetAlertsForCategory(userId, catId, Number(yr), Number(mo));
   }
 
   return {
     importBatchId,
-    importedCount: docsToInsert.length,
+    importedCount,
     skippedDuplicates
   };
 }
 
 export async function exportTransactionsCsv(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   filter: { startDate?: Date; endDate?: Date; type?: TransactionType }
 ): Promise<string> {
-  const query: Record<string, unknown> = { userId };
-  if (filter.type) query.type = filter.type;
-  if (filter.startDate || filter.endDate) {
-    const dateRange: Record<string, Date> = {};
-    if (filter.startDate) dateRange.$gte = filter.startDate;
-    if (filter.endDate) dateRange.$lte = filter.endDate;
-    query.date = dateRange;
+  const conditions: string[] = ['t.user_id = $1'];
+  const params: unknown[] = [userId];
+  let idx = 2;
+
+  if (filter.type) {
+    conditions.push(`t.type = $${idx++}`);
+    params.push(filter.type);
+  }
+  if (filter.startDate) {
+    conditions.push(`t.date >= $${idx++}`);
+    params.push(filter.startDate);
+  }
+  if (filter.endDate) {
+    conditions.push(`t.date <= $${idx++}`);
+    params.push(filter.endDate);
   }
 
-  const transactions = await Transaction.find(query)
-    .populate('categoryId', 'name')
-    .sort({ date: -1 });
+  const res = await query<{
+    date: Date;
+    type: TransactionType;
+    title: string;
+    cat_name: string;
+    amount_paise: string | number;
+    payment_method: PaymentMethod;
+    description: string;
+    is_recurring: boolean;
+  }>(
+    `SELECT t.date, t.type, t.title, c.name AS cat_name, t.amount_paise,
+            t.payment_method, t.description, t.is_recurring
+     FROM pennypilot.transactions t
+     JOIN pennypilot.categories c ON c.id = t.category_id
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY t.date DESC`,
+    params
+  );
 
   const header = [
     'Date',
@@ -321,26 +362,24 @@ export async function exportTransactionsCsv(
     'Recurring'
   ].join(',');
 
-  const lines = transactions.map((tx) => {
-    const catName =
-      (tx.categoryId as unknown as { name?: string })?.name ?? 'Uncategorized';
-    return [
-      escapeCsvCell(tx.date.toISOString().slice(0, 10)),
+  const lines = res.rows.map((tx) =>
+    [
+      escapeCsvCell(new Date(tx.date).toISOString().slice(0, 10)),
       escapeCsvCell(tx.type),
       escapeCsvCell(tx.title),
-      escapeCsvCell(catName),
-      escapeCsvCell(paiseToDecimalString(tx.amountPaise)),
-      escapeCsvCell(tx.paymentMethod),
+      escapeCsvCell(tx.cat_name || 'Uncategorized'),
+      escapeCsvCell(paiseToDecimalString(Number(tx.amount_paise))),
+      escapeCsvCell(tx.payment_method),
       escapeCsvCell(tx.description),
-      escapeCsvCell(tx.isRecurring ? 'Yes' : 'No')
-    ].join(',');
-  });
+      escapeCsvCell(tx.is_recurring ? 'Yes' : 'No')
+    ].join(',')
+  );
 
   return [header, ...lines].join('\n');
 }
 
 export async function exportFinancialReportCsv(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   month?: number,
   year?: number
 ): Promise<string> {
@@ -349,44 +388,33 @@ export async function exportFinancialReportCsv(
   const targetYear = year ?? now.getUTCFullYear();
   const { start, end } = getMonthRange(targetYear, targetMonth);
 
-  const [totalsAgg, categoryAgg, budgets] = await Promise.all([
-    Transaction.aggregate<{ _id: 'income' | 'expense'; totalPaise: number }>([
-      { $match: { userId, date: { $gte: start, $lte: end } } },
-      { $group: { _id: '$type', totalPaise: { $sum: '$amountPaise' } } }
-    ]),
-    Transaction.aggregate<{ categoryName: string; totalPaise: number; count: number }>([
-      { $match: { userId, type: 'expense', date: { $gte: start, $lte: end } } },
-      {
-        $group: {
-          _id: '$categoryId',
-          totalPaise: { $sum: '$amountPaise' },
-          count: { $sum: 1 }
-        }
-      },
-      {
-        $lookup: {
-          from: 'categories',
-          localField: '_id',
-          foreignField: '_id',
-          as: 'cat'
-        }
-      },
-      { $unwind: { path: '$cat', preserveNullAndEmptyArrays: true } },
-      {
-        $project: {
-          _id: 0,
-          categoryName: { $ifNull: ['$cat.name', 'Uncategorized'] },
-          totalPaise: 1,
-          count: 1
-        }
-      },
-      { $sort: { totalPaise: -1 } }
-    ]),
+  const [totalsRes, categoryRes, budgets] = await Promise.all([
+    query<{ type: TransactionType; total_paise: string }>(
+      `SELECT type, COALESCE(SUM(amount_paise), 0)::text AS total_paise
+       FROM pennypilot.transactions
+       WHERE user_id = $1 AND date >= $2 AND date <= $3
+       GROUP BY type`,
+      [userId, start, end]
+    ),
+    query<{ category_name: string; total_paise: string; count: string }>(
+      `SELECT c.name AS category_name, COALESCE(SUM(t.amount_paise), 0)::text AS total_paise,
+              COUNT(*)::text AS count
+       FROM pennypilot.transactions t
+       JOIN pennypilot.categories c ON c.id = t.category_id
+       WHERE t.user_id = $1 AND t.type = 'expense' AND t.date >= $2 AND t.date <= $3
+       GROUP BY c.name
+       ORDER BY SUM(t.amount_paise) DESC`,
+      [userId, start, end]
+    ),
     listBudgetsWithStats(userId, targetMonth, targetYear)
   ]);
 
-  const incomePaise = totalsAgg.find((t) => t._id === 'income')?.totalPaise ?? 0;
-  const expensePaise = totalsAgg.find((t) => t._id === 'expense')?.totalPaise ?? 0;
+  const incomePaise = Number(
+    totalsRes.rows.find((t) => t.type === 'income')?.total_paise || '0'
+  );
+  const expensePaise = Number(
+    totalsRes.rows.find((t) => t.type === 'expense')?.total_paise || '0'
+  );
   const savingsPaise = incomePaise - expensePaise;
 
   const lines: string[] = [
@@ -398,11 +426,11 @@ export async function exportFinancialReportCsv(
     `Net Savings,${escapeCsvCell(paiseToDecimalString(savingsPaise))}`,
     '',
     'Expense Category,Transactions,Total Spent (INR)',
-    ...categoryAgg.map((c) =>
+    ...categoryRes.rows.map((c) =>
       [
-        escapeCsvCell(c.categoryName),
+        escapeCsvCell(c.category_name),
         escapeCsvCell(c.count),
-        escapeCsvCell(paiseToDecimalString(c.totalPaise))
+        escapeCsvCell(paiseToDecimalString(Number(c.total_paise)))
       ].join(',')
     ),
     '',
@@ -419,7 +447,6 @@ export async function exportFinancialReportCsv(
     )
   ];
 
-  // Ensure helper import is referenced cleanly
   void rupeesToPaise;
   return lines.join('\n');
 }

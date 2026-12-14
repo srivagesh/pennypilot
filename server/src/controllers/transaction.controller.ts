@@ -5,7 +5,7 @@ import { asyncHandler } from '../utils/asyncHandler';
 
 export const listTransactions = asyncHandler(async (req: Request, res: Response) => {
   const result = await transactionService.listTransactions(
-    req.user!.objectId,
+    req.user!.id,
     req.query as unknown as transactionService.ListTransactionsFilter
   );
   sendSuccess(res, {
@@ -15,15 +15,12 @@ export const listTransactions = asyncHandler(async (req: Request, res: Response)
 });
 
 export const getTransaction = asyncHandler(async (req: Request, res: Response) => {
-  const tx = await transactionService.getTransactionById(
-    req.user!.objectId,
-    req.params.id
-  );
+  const tx = await transactionService.getTransactionById(req.user!.id, req.params.id);
   sendSuccess(res, { data: tx });
 });
 
 export const createTransaction = asyncHandler(async (req: Request, res: Response) => {
-  const tx = await transactionService.createTransaction(req.user!.objectId, req.body);
+  const tx = await transactionService.createTransaction(req.user!.id, req.body);
   sendSuccess(res, {
     statusCode: 201,
     message: 'Transaction added',
@@ -33,7 +30,7 @@ export const createTransaction = asyncHandler(async (req: Request, res: Response
 
 export const updateTransaction = asyncHandler(async (req: Request, res: Response) => {
   const tx = await transactionService.updateTransaction(
-    req.user!.objectId,
+    req.user!.id,
     req.params.id,
     req.body
   );
@@ -44,7 +41,7 @@ export const updateTransaction = asyncHandler(async (req: Request, res: Response
 });
 
 export const deleteTransaction = asyncHandler(async (req: Request, res: Response) => {
-  await transactionService.deleteTransaction(req.user!.objectId, req.params.id);
+  await transactionService.deleteTransaction(req.user!.id, req.params.id);
   sendSuccess(res, {
     message: 'Transaction deleted',
     data: null

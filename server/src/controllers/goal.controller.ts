@@ -4,12 +4,12 @@ import { sendSuccess } from '../utils/ApiResponse';
 import { asyncHandler } from '../utils/asyncHandler';
 
 export const listGoals = asyncHandler(async (req: Request, res: Response) => {
-  const goals = await goalService.listGoals(req.user!.objectId);
+  const goals = await goalService.listGoals(req.user!.id);
   sendSuccess(res, { data: goals });
 });
 
 export const createGoal = asyncHandler(async (req: Request, res: Response) => {
-  const goal = await goalService.createGoal(req.user!.objectId, req.body);
+  const goal = await goalService.createGoal(req.user!.id, req.body);
   sendSuccess(res, {
     statusCode: 201,
     message: 'Financial goal created',
@@ -18,11 +18,7 @@ export const createGoal = asyncHandler(async (req: Request, res: Response) => {
 });
 
 export const updateGoal = asyncHandler(async (req: Request, res: Response) => {
-  const goal = await goalService.updateGoal(
-    req.user!.objectId,
-    req.params.id,
-    req.body
-  );
+  const goal = await goalService.updateGoal(req.user!.id, req.params.id, req.body);
   sendSuccess(res, {
     message: 'Financial goal updated',
     data: goal
@@ -31,7 +27,7 @@ export const updateGoal = asyncHandler(async (req: Request, res: Response) => {
 
 export const contributeGoal = asyncHandler(async (req: Request, res: Response) => {
   const goal = await goalService.contributeToGoal(
-    req.user!.objectId,
+    req.user!.id,
     req.params.id,
     req.body
   );
@@ -42,7 +38,7 @@ export const contributeGoal = asyncHandler(async (req: Request, res: Response) =
 });
 
 export const deleteGoal = asyncHandler(async (req: Request, res: Response) => {
-  await goalService.deleteGoal(req.user!.objectId, req.params.id);
+  await goalService.deleteGoal(req.user!.id, req.params.id);
   sendSuccess(res, {
     message: 'Financial goal deleted',
     data: null

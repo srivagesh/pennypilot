@@ -21,12 +21,12 @@ export const login = asyncHandler(async (req: Request, res: Response) => {
 });
 
 export const getMe = asyncHandler(async (req: Request, res: Response) => {
-  const user = await authService.getProfile(req.user!.objectId);
+  const user = await authService.getProfile(req.user!.id);
   sendSuccess(res, { data: { user } });
 });
 
 export const updateProfile = asyncHandler(async (req: Request, res: Response) => {
-  const user = await authService.updateProfile(req.user!.objectId, req.body);
+  const user = await authService.updateProfile(req.user!.id, req.body);
   sendSuccess(res, {
     message: 'Profile updated successfully',
     data: { user }
@@ -34,7 +34,7 @@ export const updateProfile = asyncHandler(async (req: Request, res: Response) =>
 });
 
 export const changePassword = asyncHandler(async (req: Request, res: Response) => {
-  await authService.changePassword(req.user!.objectId, req.body);
+  await authService.changePassword(req.user!.id, req.body);
   sendSuccess(res, {
     message: 'Password updated successfully',
     data: null

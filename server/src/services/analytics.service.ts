@@ -1,10 +1,9 @@
-import mongoose from 'mongoose';
-import { Notification } from '../models/Notification';
-import { RecurringPayment } from '../models/RecurringPayment';
-import { Transaction } from '../models/Transaction';
+import { query } from '../config/db';
+import { PaymentMethod, TransactionType } from '../types/domain';
 import { getMonthRange, getPreviousMonth } from '../utils/date';
 import { calculateRatePercent } from '../utils/money';
-import { formatRecurringResponse } from './recurring.service';
+import { formatRecurringResponse, RecurringJoinRow } from './recurring.service';
+import { formatTransactionRow, TransactionJoinRow } from './transaction.service';
 
 const MONTH_NAMES = [
   'Jan',
@@ -22,7 +21,7 @@ const MONTH_NAMES = [
 ];
 
 export async function getDashboardSummary(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   month?: number,
   year?: number
 ) {
@@ -31,141 +30,136 @@ export async function getDashboardSummary(
   const targetYear = year ?? now.getUTCFullYear();
 
   const { start, end } = getMonthRange(targetYear, targetMonth);
-
-  // 6-month window ending on targetMonth/targetYear
-  const sixMonthStartDate = new Date(Date.UTC(targetYear, targetMonth - 6, 1, 0, 0, 0, 0));
+  const sixMonthStartDate = new Date(
+    Date.UTC(targetYear, targetMonth - 6, 1, 0, 0, 0, 0)
+  );
 
   const [
-    allTimeTotals,
-    monthlyTotals,
-    monthlyCategorySpend,
-    sixMonthSeriesAgg,
-    recentTransactions,
-    upcomingRecurring,
-    unreadNotificationsCount
+    allTimeRes,
+    monthlyRes,
+    categoryRes,
+    sixMonthTxRes,
+    recentRes,
+    upcomingRes,
+    unreadRes
   ] = await Promise.all([
-    Transaction.aggregate<{ _id: 'income' | 'expense'; totalPaise: number }>([
-      { $match: { userId } },
-      { $group: { _id: '$type', totalPaise: { $sum: '$amountPaise' } } }
-    ]),
-    Transaction.aggregate<{ _id: 'income' | 'expense'; totalPaise: number }>([
-      { $match: { userId, date: { $gte: start, $lte: end } } },
-      { $group: { _id: '$type', totalPaise: { $sum: '$amountPaise' } } }
-    ]),
-    Transaction.aggregate<{
-      categoryId: mongoose.Types.ObjectId;
-      categoryName: string;
-      categoryColor: string;
-      totalPaise: number;
-      count: number;
-    }>([
-      { $match: { userId, type: 'expense', date: { $gte: start, $lte: end } } },
-      {
-        $group: {
-          _id: '$categoryId',
-          totalPaise: { $sum: '$amountPaise' },
-          count: { $sum: 1 }
-        }
-      },
-      {
-        $lookup: {
-          from: 'categories',
-          localField: '_id',
-          foreignField: '_id',
-          as: 'category'
-        }
-      },
-      { $unwind: { path: '$category', preserveNullAndEmptyArrays: true } },
-      {
-        $project: {
-          _id: 0,
-          categoryId: '$_id',
-          categoryName: { $ifNull: ['$category.name', 'Uncategorized'] },
-          categoryColor: { $ifNull: ['$category.color', '#64748b'] },
-          totalPaise: 1,
-          count: 1
-        }
-      },
-      { $sort: { totalPaise: -1 } }
-    ]),
-    Transaction.aggregate<{
-      _id: { year: number; month: number; type: 'income' | 'expense' };
-      totalPaise: number;
-    }>([
-      {
-        $match: {
-          userId,
-          date: { $gte: sixMonthStartDate, $lte: end }
-        }
-      },
-      {
-        $group: {
-          _id: {
-            year: { $year: '$date' },
-            month: { $month: '$date' },
-            type: '$type'
-          },
-          totalPaise: { $sum: '$amountPaise' }
-        }
-      }
-    ]),
-    Transaction.find({ userId })
-      .populate('categoryId', 'name type icon color')
-      .sort({ date: -1, createdAt: -1 })
-      .limit(6),
-    RecurringPayment.find({ userId, isActive: true })
-      .populate('categoryId', 'name type icon color')
-      .sort({ nextDueDate: 1 })
-      .limit(5),
-    Notification.countDocuments({ userId, isRead: false })
+    query<{ type: TransactionType; total_paise: string }>(
+      `SELECT type, COALESCE(SUM(amount_paise), 0)::text AS total_paise
+       FROM pennypilot.transactions WHERE user_id = $1 GROUP BY type`,
+      [userId]
+    ),
+    query<{ type: TransactionType; total_paise: string }>(
+      `SELECT type, COALESCE(SUM(amount_paise), 0)::text AS total_paise
+       FROM pennypilot.transactions
+       WHERE user_id = $1 AND date >= $2 AND date <= $3
+       GROUP BY type`,
+      [userId, start, end]
+    ),
+    query<{
+      category_id: string;
+      category_name: string;
+      category_color: string;
+      total_paise: string;
+      count: string;
+    }>(
+      `SELECT t.category_id, c.name AS category_name, c.color AS category_color,
+              COALESCE(SUM(t.amount_paise), 0)::text AS total_paise,
+              COUNT(*)::text AS count
+       FROM pennypilot.transactions t
+       JOIN pennypilot.categories c ON c.id = t.category_id
+       WHERE t.user_id = $1 AND t.type = 'expense' AND t.date >= $2 AND t.date <= $3
+       GROUP BY t.category_id, c.name, c.color
+       ORDER BY SUM(t.amount_paise) DESC`,
+      [userId, start, end]
+    ),
+    query<{ type: TransactionType; amount_paise: string | number; date: Date }>(
+      `SELECT type, amount_paise, date
+       FROM pennypilot.transactions
+       WHERE user_id = $1 AND date >= $2 AND date <= $3`,
+      [userId, sixMonthStartDate, end]
+    ),
+    query<TransactionJoinRow>(
+      `SELECT t.*, c.name AS cat_name, c.type AS cat_type, c.icon AS cat_icon, c.color AS cat_color
+       FROM pennypilot.transactions t
+       JOIN pennypilot.categories c ON c.id = t.category_id
+       WHERE t.user_id = $1
+       ORDER BY t.date DESC, t.created_at DESC
+       LIMIT 6`,
+      [userId]
+    ),
+    query<RecurringJoinRow>(
+      `SELECT r.*, c.name AS cat_name, c.type AS cat_type, c.icon AS cat_icon, c.color AS cat_color
+       FROM pennypilot.recurring_payments r
+       JOIN pennypilot.categories c ON c.id = r.category_id
+       WHERE r.user_id = $1 AND r.is_active = true
+       ORDER BY r.next_due_date ASC
+       LIMIT 5`,
+      [userId]
+    ),
+    query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM pennypilot.notifications
+       WHERE user_id = $1 AND is_read = false`,
+      [userId]
+    )
   ]);
 
-  const allTimeIncome =
-    allTimeTotals.find((t) => t._id === 'income')?.totalPaise ?? 0;
-  const allTimeExpense =
-    allTimeTotals.find((t) => t._id === 'expense')?.totalPaise ?? 0;
+  const allTimeIncome = Number(
+    allTimeRes.rows.find((r) => r.type === 'income')?.total_paise || '0'
+  );
+  const allTimeExpense = Number(
+    allTimeRes.rows.find((r) => r.type === 'expense')?.total_paise || '0'
+  );
   const totalBalancePaise = allTimeIncome - allTimeExpense;
 
-  const monthlyIncomePaise =
-    monthlyTotals.find((t) => t._id === 'income')?.totalPaise ?? 0;
-  const monthlyExpensePaise =
-    monthlyTotals.find((t) => t._id === 'expense')?.totalPaise ?? 0;
+  const monthlyIncomePaise = Number(
+    monthlyRes.rows.find((r) => r.type === 'income')?.total_paise || '0'
+  );
+  const monthlyExpensePaise = Number(
+    monthlyRes.rows.find((r) => r.type === 'expense')?.total_paise || '0'
+  );
   const monthlySavingsPaise = monthlyIncomePaise - monthlyExpensePaise;
   const savingsRatePercent =
     monthlyIncomePaise > 0
       ? calculateRatePercent(monthlySavingsPaise, monthlyIncomePaise)
       : 0;
 
-  // Build ordered 6-month series
+  const monthBuckets = new Map<string, { income: number; expense: number }>();
+  for (const tx of sixMonthTxRes.rows) {
+    const d = new Date(tx.date);
+    const key = `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}`;
+    const entry = monthBuckets.get(key) ?? { income: 0, expense: 0 };
+    if (tx.type === 'income') entry.income += Number(tx.amount_paise);
+    else entry.expense += Number(tx.amount_paise);
+    monthBuckets.set(key, entry);
+  }
+
   const monthlyCashflow = [];
   for (let offset = 5; offset >= 0; offset -= 1) {
     const d = new Date(Date.UTC(targetYear, targetMonth - 1 - offset, 1));
     const y = d.getUTCFullYear();
     const m = d.getUTCMonth() + 1;
-    const incomePaise =
-      sixMonthSeriesAgg.find(
-        (r) => r._id.year === y && r._id.month === m && r._id.type === 'income'
-      )?.totalPaise ?? 0;
-    const expensePaise =
-      sixMonthSeriesAgg.find(
-        (r) => r._id.year === y && r._id.month === m && r._id.type === 'expense'
-      )?.totalPaise ?? 0;
-
+    const vals = monthBuckets.get(`${y}-${m}`) ?? { income: 0, expense: 0 };
     monthlyCashflow.push({
       year: y,
       month: m,
       label: `${MONTH_NAMES[m - 1]} ${String(y).slice(-2)}`,
-      incomePaise,
-      expensePaise,
-      savingsPaise: incomePaise - expensePaise
+      incomePaise: vals.income,
+      expensePaise: vals.expense,
+      savingsPaise: vals.income - vals.expense
     });
   }
 
-  const spendingByCategory = monthlyCategorySpend.map((item) => ({
-    ...item,
-    categoryId: item.categoryId.toString(),
-    sharePercent: calculateRatePercent(item.totalPaise, monthlyExpensePaise)
-  }));
+  const spendingByCategory = categoryRes.rows.map((item) => {
+    const totalPaise = Number(item.total_paise);
+    return {
+      categoryId: item.category_id,
+      categoryName: item.category_name,
+      categoryColor: item.category_color,
+      totalPaise,
+      count: Number(item.count),
+      sharePercent: calculateRatePercent(totalPaise, monthlyExpensePaise)
+    };
+  });
 
   return {
     period: { month: targetMonth, year: targetYear },
@@ -178,14 +172,14 @@ export async function getDashboardSummary(
     },
     monthlyCashflow,
     spendingByCategory,
-    recentTransactions,
-    upcomingRecurring: upcomingRecurring.map(formatRecurringResponse),
-    unreadNotificationsCount
+    recentTransactions: recentRes.rows.map(formatTransactionRow),
+    upcomingRecurring: upcomingRes.rows.map(formatRecurringResponse),
+    unreadNotificationsCount: Number(unreadRes.rows[0]?.count || '0')
   };
 }
 
 export async function getAnalyticsReports(
-  userId: mongoose.Types.ObjectId,
+  userId: string,
   period: 'weekly' | 'monthly' | 'yearly',
   month?: number,
   year?: number
@@ -202,7 +196,15 @@ export async function getAnalyticsReports(
 
   if (period === 'weekly') {
     rangeEnd = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 23, 59, 59, 999)
+      Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate(),
+        23,
+        59,
+        59,
+        999
+      )
     );
     rangeStart = new Date(rangeEnd.getTime() - 11 * 7 * 24 * 60 * 60 * 1000);
     rangeStart.setUTCHours(0, 0, 0, 0);
@@ -214,103 +216,54 @@ export async function getAnalyticsReports(
     rangeStart = new Date(Date.UTC(targetYear, targetMonth - 12, 1, 0, 0, 0, 0));
   }
 
-  const [seriesAgg, categoryAgg, currentMonthAgg, prevMonthAgg, paymentMethodAgg] =
+  const [periodTxRes, categoryRes, currentMonthRes, prevMonthRes, paymentMethodRes] =
     await Promise.all([
-      Transaction.aggregate<{
-        _id: { year: number; bucket: number; type: 'income' | 'expense' };
-        totalPaise: number;
-      }>([
-        { $match: { userId, date: { $gte: rangeStart, $lte: rangeEnd } } },
-        {
-          $group: {
-            _id: {
-              year:
-                period === 'weekly'
-                  ? { $isoWeekYear: '$date' }
-                  : { $year: '$date' },
-              bucket:
-                period === 'weekly'
-                  ? { $isoWeek: '$date' }
-                  : period === 'monthly'
-                    ? { $month: '$date' }
-                    : { $year: '$date' },
-              type: '$type'
-            },
-            totalPaise: { $sum: '$amountPaise' }
-          }
-        }
-      ]),
-      Transaction.aggregate<{
-        categoryId: mongoose.Types.ObjectId;
-        categoryName: string;
-        categoryColor: string;
-        totalPaise: number;
-        count: number;
-      }>([
-        {
-          $match: {
-            userId,
-            type: 'expense',
-            date: { $gte: rangeStart, $lte: rangeEnd }
-          }
-        },
-        {
-          $group: {
-            _id: '$categoryId',
-            totalPaise: { $sum: '$amountPaise' },
-            count: { $sum: 1 }
-          }
-        },
-        {
-          $lookup: {
-            from: 'categories',
-            localField: '_id',
-            foreignField: '_id',
-            as: 'category'
-          }
-        },
-        { $unwind: { path: '$category', preserveNullAndEmptyArrays: true } },
-        {
-          $project: {
-            _id: 0,
-            categoryId: '$_id',
-            categoryName: { $ifNull: ['$category.name', 'Uncategorized'] },
-            categoryColor: { $ifNull: ['$category.color', '#64748b'] },
-            totalPaise: 1,
-            count: 1
-          }
-        },
-        { $sort: { totalPaise: -1 } }
-      ]),
-      Transaction.aggregate<{ _id: 'income' | 'expense'; totalPaise: number }>([
-        { $match: { userId, date: { $gte: currentRange.start, $lte: currentRange.end } } },
-        { $group: { _id: '$type', totalPaise: { $sum: '$amountPaise' } } }
-      ]),
-      Transaction.aggregate<{ _id: 'income' | 'expense'; totalPaise: number }>([
-        { $match: { userId, date: { $gte: prevRange.start, $lte: prevRange.end } } },
-        { $group: { _id: '$type', totalPaise: { $sum: '$amountPaise' } } }
-      ]),
-      Transaction.aggregate<{
-        _id: string;
-        totalPaise: number;
-        count: number;
-      }>([
-        {
-          $match: {
-            userId,
-            type: 'expense',
-            date: { $gte: rangeStart, $lte: rangeEnd }
-          }
-        },
-        {
-          $group: {
-            _id: '$paymentMethod',
-            totalPaise: { $sum: '$amountPaise' },
-            count: { $sum: 1 }
-          }
-        },
-        { $sort: { totalPaise: -1 } }
-      ])
+      query<{ type: TransactionType; amount_paise: string | number; date: Date }>(
+        `SELECT type, amount_paise, date
+         FROM pennypilot.transactions
+         WHERE user_id = $1 AND date >= $2 AND date <= $3`,
+        [userId, rangeStart, rangeEnd]
+      ),
+      query<{
+        category_id: string;
+        category_name: string;
+        category_color: string;
+        total_paise: string;
+        count: string;
+      }>(
+        `SELECT t.category_id, c.name AS category_name, c.color AS category_color,
+                COALESCE(SUM(t.amount_paise), 0)::text AS total_paise,
+                COUNT(*)::text AS count
+         FROM pennypilot.transactions t
+         JOIN pennypilot.categories c ON c.id = t.category_id
+         WHERE t.user_id = $1 AND t.type = 'expense' AND t.date >= $2 AND t.date <= $3
+         GROUP BY t.category_id, c.name, c.color
+         ORDER BY SUM(t.amount_paise) DESC`,
+        [userId, rangeStart, rangeEnd]
+      ),
+      query<{ type: TransactionType; total_paise: string }>(
+        `SELECT type, COALESCE(SUM(amount_paise), 0)::text AS total_paise
+         FROM pennypilot.transactions
+         WHERE user_id = $1 AND date >= $2 AND date <= $3
+         GROUP BY type`,
+        [userId, currentRange.start, currentRange.end]
+      ),
+      query<{ type: TransactionType; total_paise: string }>(
+        `SELECT type, COALESCE(SUM(amount_paise), 0)::text AS total_paise
+         FROM pennypilot.transactions
+         WHERE user_id = $1 AND date >= $2 AND date <= $3
+         GROUP BY type`,
+        [userId, prevRange.start, prevRange.end]
+      ),
+      query<{ payment_method: PaymentMethod; total_paise: string; count: string }>(
+        `SELECT payment_method, COALESCE(SUM(amount_paise), 0)::text AS total_paise,
+                COUNT(*)::text AS count
+         FROM pennypilot.transactions
+         WHERE user_id = $1 AND type = 'expense' AND date >= $2 AND date <= $3
+         GROUP BY payment_method
+         ORDER BY SUM(amount_paise) DESC`,
+        [userId, rangeStart, rangeEnd]
+      )
     ]);
 
   const trends: Array<{
@@ -322,15 +275,15 @@ export async function getAnalyticsReports(
 
   if (period === 'weekly') {
     const bucketMap = new Map<string, { income: number; expense: number }>();
-    for (const row of seriesAgg) {
-      const key = `${row._id.year}-W${String(row._id.bucket).padStart(2, '0')}`;
-      const existing = bucketMap.get(key) ?? { income: 0, expense: 0 };
-      if (row._id.type === 'income') existing.income += row.totalPaise;
-      else existing.expense += row.totalPaise;
-      bucketMap.set(key, existing);
+    for (const tx of periodTxRes.rows) {
+      const { isoYear, isoWeek } = getIsoWeekInfo(new Date(tx.date));
+      const key = `${isoYear}-W${String(isoWeek).padStart(2, '0')}`;
+      const entry = bucketMap.get(key) ?? { income: 0, expense: 0 };
+      if (tx.type === 'income') entry.income += Number(tx.amount_paise);
+      else entry.expense += Number(tx.amount_paise);
+      bucketMap.set(key, entry);
     }
 
-    // Build consecutive 12 weeks labels using ISO week calculation
     for (let i = 11; i >= 0; i -= 1) {
       const d = new Date(rangeEnd.getTime() - i * 7 * 24 * 60 * 60 * 1000);
       const { isoYear, isoWeek } = getIsoWeekInfo(d);
@@ -344,57 +297,79 @@ export async function getAnalyticsReports(
       });
     }
   } else if (period === 'yearly') {
+    const bucketMap = new Map<number, { income: number; expense: number }>();
+    for (const tx of periodTxRes.rows) {
+      const y = new Date(tx.date).getUTCFullYear();
+      const entry = bucketMap.get(y) ?? { income: 0, expense: 0 };
+      if (tx.type === 'income') entry.income += Number(tx.amount_paise);
+      else entry.expense += Number(tx.amount_paise);
+      bucketMap.set(y, entry);
+    }
+
     for (let y = targetYear - 4; y <= targetYear; y += 1) {
-      const incomePaise =
-        seriesAgg.find((r) => r._id.bucket === y && r._id.type === 'income')
-          ?.totalPaise ?? 0;
-      const expensePaise =
-        seriesAgg.find((r) => r._id.bucket === y && r._id.type === 'expense')
-          ?.totalPaise ?? 0;
+      const vals = bucketMap.get(y) ?? { income: 0, expense: 0 };
       trends.push({
         label: String(y),
-        incomePaise,
-        expensePaise,
-        savingsPaise: incomePaise - expensePaise
+        incomePaise: vals.income,
+        expensePaise: vals.expense,
+        savingsPaise: vals.income - vals.expense
       });
     }
   } else {
+    const bucketMap = new Map<string, { income: number; expense: number }>();
+    for (const tx of periodTxRes.rows) {
+      const d = new Date(tx.date);
+      const key = `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}`;
+      const entry = bucketMap.get(key) ?? { income: 0, expense: 0 };
+      if (tx.type === 'income') entry.income += Number(tx.amount_paise);
+      else entry.expense += Number(tx.amount_paise);
+      bucketMap.set(key, entry);
+    }
+
     for (let offset = 11; offset >= 0; offset -= 1) {
       const d = new Date(Date.UTC(targetYear, targetMonth - 1 - offset, 1));
       const y = d.getUTCFullYear();
       const m = d.getUTCMonth() + 1;
-      const incomePaise =
-        seriesAgg.find(
-          (r) => r._id.year === y && r._id.bucket === m && r._id.type === 'income'
-        )?.totalPaise ?? 0;
-      const expensePaise =
-        seriesAgg.find(
-          (r) => r._id.year === y && r._id.bucket === m && r._id.type === 'expense'
-        )?.totalPaise ?? 0;
+      const vals = bucketMap.get(`${y}-${m}`) ?? { income: 0, expense: 0 };
       trends.push({
         label: `${MONTH_NAMES[m - 1]} ${String(y).slice(-2)}`,
-        incomePaise,
-        expensePaise,
-        savingsPaise: incomePaise - expensePaise
+        incomePaise: vals.income,
+        expensePaise: vals.expense,
+        savingsPaise: vals.income - vals.expense
       });
     }
   }
 
-  const totalPeriodExpensePaise = categoryAgg.reduce((acc, c) => acc + c.totalPaise, 0);
-  const categoryAnalysis = categoryAgg.map((c) => ({
-    ...c,
-    categoryId: c.categoryId.toString(),
-    sharePercent: calculateRatePercent(c.totalPaise, totalPeriodExpensePaise)
-  }));
+  const totalPeriodExpensePaise = categoryRes.rows.reduce(
+    (acc, c) => acc + Number(c.total_paise),
+    0
+  );
+  const categoryAnalysis = categoryRes.rows.map((c) => {
+    const totalPaise = Number(c.total_paise);
+    return {
+      categoryId: c.category_id,
+      categoryName: c.category_name,
+      categoryColor: c.category_color,
+      totalPaise,
+      count: Number(c.count),
+      sharePercent: calculateRatePercent(totalPaise, totalPeriodExpensePaise)
+    };
+  });
 
-  const currentIncome =
-    currentMonthAgg.find((t) => t._id === 'income')?.totalPaise ?? 0;
-  const currentExpense =
-    currentMonthAgg.find((t) => t._id === 'expense')?.totalPaise ?? 0;
+  const currentIncome = Number(
+    currentMonthRes.rows.find((t) => t.type === 'income')?.total_paise || '0'
+  );
+  const currentExpense = Number(
+    currentMonthRes.rows.find((t) => t.type === 'expense')?.total_paise || '0'
+  );
   const currentSavings = currentIncome - currentExpense;
 
-  const prevIncome = prevMonthAgg.find((t) => t._id === 'income')?.totalPaise ?? 0;
-  const prevExpense = prevMonthAgg.find((t) => t._id === 'expense')?.totalPaise ?? 0;
+  const prevIncome = Number(
+    prevMonthRes.rows.find((t) => t.type === 'income')?.total_paise || '0'
+  );
+  const prevExpense = Number(
+    prevMonthRes.rows.find((t) => t.type === 'expense')?.total_paise || '0'
+  );
   const prevSavings = prevIncome - prevExpense;
 
   return {
@@ -402,12 +377,15 @@ export async function getAnalyticsReports(
     trends,
     categoryAnalysis,
     highestSpendingCategories: categoryAnalysis.slice(0, 5),
-    paymentMethodBreakdown: paymentMethodAgg.map((p) => ({
-      paymentMethod: p._id,
-      totalPaise: p.totalPaise,
-      count: p.count,
-      sharePercent: calculateRatePercent(p.totalPaise, totalPeriodExpensePaise)
-    })),
+    paymentMethodBreakdown: paymentMethodRes.rows.map((p) => {
+      const totalPaise = Number(p.total_paise);
+      return {
+        paymentMethod: p.payment_method,
+        totalPaise,
+        count: Number(p.count),
+        sharePercent: calculateRatePercent(totalPaise, totalPeriodExpensePaise)
+      };
+    }),
     monthOverMonth: {
       currentLabel: `${MONTH_NAMES[targetMonth - 1]} ${targetYear}`,
       previousLabel: `${MONTH_NAMES[prev.month - 1]} ${prev.year}`,

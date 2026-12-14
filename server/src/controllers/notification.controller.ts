@@ -4,20 +4,20 @@ import { sendSuccess } from '../utils/ApiResponse';
 import { asyncHandler } from '../utils/asyncHandler';
 
 export const listNotifications = asyncHandler(async (req: Request, res: Response) => {
-  const data = await notificationService.listNotifications(req.user!.objectId);
+  const data = await notificationService.listNotifications(req.user!.id);
   sendSuccess(res, { data });
 });
 
 export const markRead = asyncHandler(async (req: Request, res: Response) => {
   const item = await notificationService.markNotificationRead(
-    req.user!.objectId,
+    req.user!.id,
     req.params.id
   );
   sendSuccess(res, { data: item });
 });
 
 export const markAllRead = asyncHandler(async (req: Request, res: Response) => {
-  const result = await notificationService.markAllNotificationsRead(req.user!.objectId);
+  const result = await notificationService.markAllNotificationsRead(req.user!.id);
   sendSuccess(res, {
     message: 'All notifications marked as read',
     data: result

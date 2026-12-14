@@ -1,11 +1,11 @@
 import app from './app';
-import { connectDatabase, disconnectDatabase } from './config/db';
+import { disconnectDatabase, ensureSchema } from './config/db';
 import { env } from './config/env';
 
 async function bootstrap(): Promise<void> {
   try {
-    await connectDatabase();
-    console.log('Connected to MongoDB');
+    await ensureSchema();
+    console.log('Connected to Supabase Postgres');
 
     const server = app.listen(env.PORT, () => {
       console.log(`PennyPilot API listening on http://localhost:${env.PORT}/api/v1`);

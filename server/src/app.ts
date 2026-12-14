@@ -2,12 +2,15 @@ import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
 import morgan from 'morgan';
-import { connectDatabase } from './config/db';
+import { ensureSchema, registerAutoSeedHook } from './config/db';
 import { env } from './config/env';
 import { errorHandler, notFoundHandler } from './middleware/error.middleware';
 import { apiRateLimiter } from './middleware/rateLimit.middleware';
 import apiRoutes from './routes';
 import { sanitizeNoSqlPayload } from './utils/sanitize';
+import { seedDemoData } from './utils/seed';
+
+registerAutoSeedHook(() => seedDemoData({ resetExisting: false }));
 
 const app = express();
 
@@ -34,7 +37,6 @@ if (env.NODE_ENV === 'development') {
   app.use(morgan('dev'));
 }
 
-// Strip Mongo operator keys ($ / .) from incoming payloads
 app.use((req, _res, next) => {
   sanitizeNoSqlPayload(req.body);
   sanitizeNoSqlPayload(req.query);
@@ -42,11 +44,11 @@ app.use((req, _res, next) => {
   next();
 });
 
-// Ensure MongoDB is connected in serverless runtimes (skip health check so it can report status)
+// Ensure Postgres schema (and initial demo seed if empty) before handling API routes
 app.use('/api/v1', async (req, _res, next) => {
   if (req.path === '/health') return next();
   try {
-    await connectDatabase();
+    await ensureSchema();
     next();
   } catch (err) {
     next(err);

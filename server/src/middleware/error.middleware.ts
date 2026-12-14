@@ -1,5 +1,4 @@
 import { NextFunction, Request, Response } from 'express';
-import mongoose from 'mongoose';
 import multer from 'multer';
 import { env } from '../config/env';
 import { ApiError } from '../utils/ApiError';
@@ -31,34 +30,28 @@ export function errorHandler(
     });
   }
 
-  if (err instanceof mongoose.Error.CastError) {
+  const pgErr = err as { code?: string; detail?: string; message?: string };
+  if (pgErr?.code === '23505') {
+    return res.status(409).json({
+      success: false,
+      message: 'A record with those unique values already exists',
+      code: 'DUPLICATE_KEY'
+    });
+  }
+
+  if (pgErr?.code === '22P02') {
     return res.status(400).json({
       success: false,
-      message: `Invalid identifier for field "${err.path}"`,
+      message: 'Invalid identifier or value syntax',
       code: 'INVALID_ID'
     });
   }
 
-  if (err instanceof mongoose.Error.ValidationError) {
-    const errors = Object.values(err.errors).map((e) => ({
-      field: e.path,
-      message: e.message
-    }));
+  if (pgErr?.code === '23503' || pgErr?.code === '23514') {
     return res.status(400).json({
       success: false,
-      message: 'Database validation failed',
-      code: 'VALIDATION_ERROR',
-      errors
-    });
-  }
-
-  const maybeMongoError = err as { code?: number; keyValue?: Record<string, unknown> };
-  if (maybeMongoError?.code === 11000) {
-    const fields = Object.keys(maybeMongoError.keyValue || {});
-    return res.status(409).json({
-      success: false,
-      message: `Duplicate value for ${fields.join(', ') || 'unique field'}`,
-      code: 'DUPLICATE_KEY'
+      message: 'Database constraint violation',
+      code: 'CONSTRAINT_ERROR'
     });
   }
 
